@@ -5,6 +5,7 @@
   const STORAGE_SHAPES_KEY = "siteboard_shapes_v1";
   const STORAGE_NOTES_KEY = "siteboard_notes_v1";
   const STORAGE_THEME_KEY = "siteboard_theme_v1";
+  const STORAGE_SECRET_KEY = "siteboard_secret_v1";
 
   const DRAG_THRESHOLD_PX = 5;
 
@@ -101,7 +102,7 @@
   let lastFocusedBeforeModal = null;
 
   // --- Theme ---
-  function applyTheme(theme) {
+  function applyTheme(theme, shouldSync = true) {
     const resolved = theme === "dark" ? "dark" : "light";
     document.documentElement.setAttribute("data-theme", resolved);
     localStorage.setItem(STORAGE_THEME_KEY, resolved);
@@ -110,9 +111,10 @@
       resolved === "dark" ? "Switch to light mode" : "Switch to dark mode"
     );
     themeToggleBtn.setAttribute("aria-pressed", String(resolved === "dark"));
+    if (shouldSync) scheduleRemoteSync();
   }
 
-  applyTheme(localStorage.getItem(STORAGE_THEME_KEY) || "light");
+  applyTheme(localStorage.getItem(STORAGE_THEME_KEY) || "light", false);
   themeToggleBtn.addEventListener("click", () => {
     applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark");
   });
@@ -136,25 +138,30 @@
   function saveItems() {
     localStorage.setItem(STORAGE_ITEMS_KEY, JSON.stringify(items));
     updateEmptyHint();
+    scheduleRemoteSync();
   }
 
   function saveStrokes() {
     localStorage.setItem(STORAGE_STROKES_KEY, JSON.stringify(strokes));
     updateEmptyHint();
+    scheduleRemoteSync();
   }
 
   function saveShapes() {
     localStorage.setItem(STORAGE_SHAPES_KEY, JSON.stringify(shapes));
     updateEmptyHint();
+    scheduleRemoteSync();
   }
 
   function saveNotes() {
     localStorage.setItem(STORAGE_NOTES_KEY, JSON.stringify(notes));
     updateEmptyHint();
+    scheduleRemoteSync();
   }
 
   function saveVault() {
     localStorage.setItem(STORAGE_VAULT_KEY, JSON.stringify(vault));
+    scheduleRemoteSync();
   }
 
   function upsertVaultSite(site) {
@@ -1818,10 +1825,105 @@
     renderAllNotes();
   });
 
+  // --- PostgreSQL / Vercel API Sync ---
+  const isHttpOrigin = window.location.protocol.startsWith("http");
+  let remoteSyncTimer = null;
+  let remoteDisabled = false;
+
+  function scheduleRemoteSync() {
+    if (!isHttpOrigin || remoteDisabled) return;
+    clearTimeout(remoteSyncTimer);
+    remoteSyncTimer = setTimeout(pushRemoteState, 450);
+  }
+
+  async function pushRemoteState() {
+    if (!isHttpOrigin || remoteDisabled) return;
+    const payload = {
+      items,
+      vault,
+      strokes,
+      shapes,
+      notes,
+      theme: document.documentElement.getAttribute("data-theme") || "light"
+    };
+
+    try {
+      const headers = { "Content-Type": "application/json" };
+      const secret = localStorage.getItem(STORAGE_SECRET_KEY);
+      if (secret) headers["x-board-secret"] = secret;
+
+      const res = await fetch("/api/board", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload)
+      });
+
+      if (res.status === 401) {
+        const entered = window.prompt("Enter board passcode to save changes:");
+        if (entered) {
+          localStorage.setItem(STORAGE_SECRET_KEY, entered);
+          await pushRemoteState();
+        }
+      } else if (res.status === 404 || res.status === 503) {
+        remoteDisabled = true;
+      }
+    } catch {
+      // Offline or local static server without /api/board
+    }
+  }
+
+  async function loadFromRemote() {
+    if (!isHttpOrigin) return;
+    try {
+      const res = await fetch("/api/board");
+      if (res.status === 404 || res.status === 503) {
+        remoteDisabled = true;
+        return;
+      }
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json.empty || !json.data) return;
+
+      const d = json.data;
+      if (Array.isArray(d.items)) {
+        items = d.items;
+        localStorage.setItem(STORAGE_ITEMS_KEY, JSON.stringify(items));
+      }
+      if (Array.isArray(d.vault)) {
+        vault = d.vault;
+        localStorage.setItem(STORAGE_VAULT_KEY, JSON.stringify(vault));
+      }
+      if (Array.isArray(d.strokes)) {
+        strokes = d.strokes;
+        localStorage.setItem(STORAGE_STROKES_KEY, JSON.stringify(strokes));
+      }
+      if (Array.isArray(d.shapes)) {
+        shapes = d.shapes;
+        localStorage.setItem(STORAGE_SHAPES_KEY, JSON.stringify(shapes));
+      }
+      if (Array.isArray(d.notes)) {
+        notes = d.notes;
+        localStorage.setItem(STORAGE_NOTES_KEY, JSON.stringify(notes));
+      }
+      if (d.theme) {
+        applyTheme(d.theme, false);
+      }
+
+      renderAllSites();
+      renderStrokes();
+      renderAllShapes();
+      renderAllNotes();
+      renderChest();
+    } catch {
+      // Offline or local static server without /api/board
+    }
+  }
+
   // Initial render
   renderAllSites();
   renderStrokes();
   renderAllShapes();
   renderAllNotes();
   renderChest();
+  loadFromRemote();
 })();
